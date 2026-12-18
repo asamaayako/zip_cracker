@@ -93,22 +93,31 @@ pub fn bruteforce_attack(params: &BruteforceParams) -> BruteforceResult {
         let total_combinations = (chars.len() as u64).pow(current_len);
         total_tested += total_combinations;
 
-        // 使用索引并行搜索，零内存预分配
-        let result = (0..total_combinations).into_par_iter().find_any(|&index| {
-            if found.load(Ordering::Relaxed) {
-                return false;
-            }
-
-            let pwd = index_to_password(index, &chars, current_len as usize);
-            if params
-                .handler
-                .try_password(params.archive_path, &pwd, params.target)
-            {
-                found.store(true, Ordering::Relaxed);
-                return true;
-            }
-            false
-        });
+        // 使用索引并行搜索，零内存预分配；每个线程只打开一次压缩包
+        let result = (0..total_combinations)
+            .into_par_iter()
+            .map_init(
+                || {
+                    params
+                        .handler
+                        .open_tester(params.archive_path, params.target)
+                        .ok()
+                },
+                |tester, index| {
+                    if found.load(Ordering::Relaxed) {
+                        return None;
+                    }
+                    let tester = tester.as_mut()?;
+                    let pwd = index_to_password(index, &chars, current_len as usize);
+                    if tester.try_password(&pwd) {
+                        found.store(true, Ordering::Relaxed);
+                        return Some(index);
+                    }
+                    None
+                },
+            )
+            .find_any(Option::is_some)
+            .flatten();
 
         if let Some(index) = result {
             result_password = Some(index_to_password(index, &chars, current_len as usize));

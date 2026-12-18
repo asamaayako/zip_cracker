@@ -132,17 +132,22 @@ pub fn dictionary_attack(
     let found = Arc::new(AtomicBool::new(false));
     let password = passwords
         .par_iter()
-        .find_any(|password| {
-            if found.load(Ordering::Relaxed) {
-                return false;
-            }
-            if handler.try_password(archive_path, password, target) {
-                found.store(true, Ordering::Relaxed);
-                return true;
-            }
-            false
-        })
-        .cloned();
+        .map_init(
+            || handler.open_tester(archive_path, target).ok(),
+            |tester, password| {
+                if found.load(Ordering::Relaxed) {
+                    return None;
+                }
+                let tester = tester.as_mut()?;
+                if tester.try_password(password) {
+                    found.store(true, Ordering::Relaxed);
+                    return Some(password.clone());
+                }
+                None
+            },
+        )
+        .find_any(Option::is_some)
+        .flatten();
 
     let elapsed = start.elapsed();
 

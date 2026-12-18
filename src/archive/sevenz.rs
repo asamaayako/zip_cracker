@@ -1,11 +1,54 @@
 use std::fs::File;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::io::{Seek, SeekFrom};
 
 use super::common::{get_extension, is_infer_supported, verify_content};
-use super::{ArchiveHandler, TargetFile};
+use super::{ArchiveHandler, PasswordTester, TargetFile};
 
 pub struct SevenZHandler;
+
+/// 一个线程私有的 7z 验证器：目录只解析一次，文件句柄只打开一次
+struct SevenZTester {
+    archive: sevenz_rust::Archive,
+    file: File,
+    target_name: String,
+    target_extension: String,
+}
+
+impl PasswordTester for SevenZTester {
+    fn try_password(&mut self, password: &str) -> bool {
+        let mut source = &self.file;
+        if source.seek(SeekFrom::Start(0)).is_err() {
+            return false;
+        }
+
+        let target_name = self.target_name.clone();
+        let target_extension = self.target_extension.clone();
+        let mut found = false;
+
+        // 复用已解析的目录，每次只重建解码栈
+        let mut reader =
+            sevenz_rust::SevenZReader::from_archive(self.archive.clone(), source, password.into());
+
+        let result = reader.for_each_entries(|entry, input| {
+            if entry.is_directory() {
+                return Ok(true);
+            }
+            if entry.name() == target_name {
+                let mut buffer = [0u8; 8192];
+                if let Ok(bytes_read) = input.read(&mut buffer)
+                    && bytes_read > 0
+                    && verify_content(&buffer[..bytes_read], &target_extension)
+                {
+                    found = true;
+                }
+                return Ok(false);
+            }
+            Ok(true)
+        });
+
+        result.is_ok() && found
+    }
+}
 
 impl ArchiveHandler for SevenZHandler {
     fn detect_target(&self, path: &str) -> Option<TargetFile> {
@@ -52,52 +95,24 @@ impl ArchiveHandler for SevenZHandler {
         Ok(archive.files.len())
     }
 
-    fn try_password(&self, path: &str, password: &str, target: &TargetFile) -> bool {
-        let Ok(file) = File::open(path) else {
-            return false;
-        };
-
-        let target_name = target.name.clone();
-        let target_ext = target.extension.clone();
-        let found = Arc::new(AtomicBool::new(false));
-        let found_clone = Arc::clone(&found);
-
-        // 使用自定义提取函数，只验证目标文件，不写入磁盘
-        let result = sevenz_rust::decompress_with_extract_fn_and_password(
+    fn open_tester(
+        &self,
+        path: &str,
+        target: &TargetFile,
+    ) -> Result<Box<dyn PasswordTester>, String> {
+        let mut file = File::open(path).map_err(|e| format!("无法打开 7z 文件: {e}"))?;
+        let len = file
+            .metadata()
+            .map_err(|e| format!("无法获取文件大小: {e}"))?
+            .len();
+        let archive = sevenz_rust::Archive::read(&mut file, len, &[])
+            .map_err(|e| format!("无法解析 7z 文件: {e}"))?;
+        Ok(Box::new(SevenZTester {
+            archive,
             file,
-            std::path::Path::new("."), // 不会实际写入
-            password.into(),
-            move |entry, reader, _dest_path| {
-                // 跳过目录
-                if entry.is_directory() {
-                    return Ok(true);
-                }
-
-                // 只处理目标文件
-                if entry.name() == target_name {
-                    // 读取文件内容到内存验证
-                    let mut buffer = vec![0u8; 8192];
-                    if let Ok(bytes_read) = reader.read(&mut buffer)
-                        && bytes_read > 0
-                        && verify_content(&buffer[..bytes_read], &target_ext)
-                    {
-                        found_clone.store(true, Ordering::Relaxed);
-                    }
-                    // 找到目标后可以停止（返回 false 停止遍历）
-                    return Ok(false);
-                }
-
-                // 跳过其他文件（不写入磁盘）
-                Ok(true)
-            },
-        );
-
-        // 解压错误（密码错误）返回 false
-        if result.is_err() {
-            return false;
-        }
-
-        found.load(Ordering::Relaxed)
+            target_name: target.name.clone(),
+            target_extension: target.extension.clone(),
+        }))
     }
 
     fn format_name(&self) -> &'static str {
